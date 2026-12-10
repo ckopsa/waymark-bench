@@ -1547,6 +1547,74 @@ class TestDiscard(BenchCase):
         self.assertEqual(missing["refused"], "no_worktree")
 
 
+class TestRestore(BenchCase):
+
+    BASE_BYTES = b"PK\x03\x04\x00\xffbase\x00\x01"
+
+    def binary_on_main(self):
+        other = util.clone(self.root, self.clone_url)
+        with open(os.path.join(other, "report.xlsx"), "wb") as handle:
+            handle.write(self.BASE_BYTES)
+        util.git(["add", "-A"], cwd=other)
+        util.git(["commit", "-m", "a binary report"], cwd=other)
+        util.git(["push", "origin", "main"], cwd=other)
+
+    def test_restore_puts_a_binary_file_back_from_the_base(self):
+        self.binary_on_main()
+        path = self.prepared()
+        full = os.path.join(path, "report.xlsx")
+        with open(full, "wb") as handle:
+            handle.write(b"PK\x03\x04\x00\xferewritten by a test\x00")
+        self.ok("submit", branch="work", message="a test rewrote the report")
+        answer = self.ok("restore", branch="work", path="report.xlsx")
+        self.assertEqual(answer["operation"], "restore")
+        self.assertEqual(answer["base"], "main")
+        self.assertEqual(answer["dirty"], 1)
+        with open(full, "rb") as handle:
+            self.assertEqual(handle.read(), self.BASE_BYTES)
+        self.assertTrue(self.ok("submit", branch="work", message="revert the report")["pushed"])
+        self.assertEqual(self.ok("status", branch="work")["dirty"], 0)
+        diff = util.git(["diff", "--name-only", "origin/main", "HEAD"], cwd=path)
+        self.assertNotIn("report.xlsx", diff)
+
+    def test_restore_puts_an_uncommitted_text_file_back(self):
+        path = self.prepared()
+        util.write(os.path.join(path, "docs/a.txt"), "alpha\nchanged\n")
+        answer = self.ok("restore", branch="work", path="docs/a.txt")
+        self.assertEqual(answer["dirty"], 0)
+        with open(os.path.join(path, "docs/a.txt"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "alpha\nbravo\ncharlie\n")
+
+    def test_restore_removes_a_path_the_base_lacks(self):
+        path = self.prepared()
+        util.write(os.path.join(path, "extra.txt"), "an extra file\n")
+        self.ok("submit", branch="work", message="an extra file")
+        answer = self.ok("restore", branch="work", path="extra.txt")
+        self.assertEqual(answer["operation"], "remove")
+        self.assertFalse(os.path.exists(os.path.join(path, "extra.txt")))
+        self.assertTrue(self.ok("submit", branch="work", message="drop the extra file")["pushed"])
+        files = util.git(["ls-tree", "-r", "--name-only", "HEAD"], cwd=path)
+        self.assertNotIn("extra.txt", files)
+
+    def test_restore_refuses_a_path_nowhere(self):
+        self.prepared()
+        answer = self.refused("restore", branch="work", path="nowhere.txt")
+        self.assertEqual(answer["refused"], "not_found")
+
+    def test_restore_refuses_the_whole_worktree(self):
+        self.prepared()
+        answer = self.refused("restore", branch="work", path=".")
+        self.assertEqual(answer["refused"], "input")
+
+    def test_restore_refuses_a_protected_path_without_the_scope(self):
+        path = self.prepared()
+        util.write(os.path.join(path, ".github/workflows/ci.yml"), "name: changed\n")
+        answer = self.refused("restore", branch="work", path=".github/workflows/ci.yml")
+        self.assertEqual(answer["refused"], "protected")
+        self.ok("restore", branch="work", path=".github/workflows/ci.yml", allow_protected=True)
+        self.assertEqual(self.ok("status", branch="work")["dirty"], 0)
+
+
 class TestNarrow(BenchCase):
     """The narrow call: allow, seat and sitting."""
 

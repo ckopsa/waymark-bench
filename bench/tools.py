@@ -3391,6 +3391,51 @@ def discard(bench, args):
                 "dropped": False}
 
 
+def restore(bench, args):
+    """Puts one path back as the base branch has it, or removes it when the base has none.
+
+    It is git checkout <base> -- <path>, so a binary file comes back byte
+    for byte. The path goes in the ledger of written paths: the next submit
+    carries the revert.
+    """
+    repo = bench.repo(args.get("repo"))
+    branch = check_branch(_text(args, "branch", required=True))
+    allow_protected = bool(args.get("allow_protected"))
+    allow = _globs(args, "allow")
+    with bench.lock(repo.name):
+        worktree = bench.worktree(repo, branch)
+        bench.no_landing(repo, branch)
+        full, rel = bench.resolve(repo, worktree, _text(args, "path", required=True),
+                                  for_write=True, allow_protected=allow_protected, allow=allow)
+        if rel == ".":
+            raise Refusal("input", field="path", reason="name one path, not the whole worktree",
+                          remedy="use discard to put the whole worktree back")
+        base = bench.base_of(repo, branch)
+        base_head = git.rev_parse(base_ref_of(bench.bare_dir(repo.name), base), cwd=worktree)
+        listed = git.out(["ls-tree", "-r", "-z", "--name-only", base_head, "--", rel], cwd=worktree)
+        if any(name for name in listed.split("\0")):
+            git.run(["checkout", base_head, "--", rel], cwd=worktree)
+            operation = "restore"
+        else:
+            tracked = git.out(["ls-files", "-z", "--", rel], cwd=worktree)
+            if not os.path.lexists(full) and not tracked:
+                raise Refusal("not_found", path=rel, base=base,
+                              reason="the path is neither on the base nor in the worktree")
+            git.run(["rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", rel],
+                    cwd=worktree, check=False)
+            if os.path.isdir(full) and not os.path.islink(full):
+                shutil.rmtree(full, ignore_errors=True)
+            elif os.path.lexists(full):
+                os.remove(full)
+            operation = "remove"
+        note_written(worktree, [rel])
+        answer = {"repo": repo.name, "branch": branch, "path": rel, "base": base,
+                  "operation": operation, "dirty": len(status_paths(worktree))}
+        if os.path.isfile(full):
+            answer["hash"] = git.line(["hash-object", "--", full], cwd=worktree)
+        return answer
+
+
 MERGE_METHODS = ("merge", "squash", "rebase")
 
 
@@ -5529,6 +5574,32 @@ TOOL_SPECS = [
                 "sitting": _SITTING,
             },
             "required": ["repo", "branch"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "restore",
+        "function": restore,
+        "description": (
+            "Puts one path back as the base branch has it: git checkout <base> -- <path>, "
+            "so a binary file a test rewrote comes back byte for byte. When the base has no "
+            "such path, the path is removed. The next submit carries the revert. A write "
+            "under .github/ or .claude/ is refused when the scope does not name the path. "
+            "With allow, a path that no glob of the list matches is refused."
+        ),
+        "schema": {
+            "type": "object",
+            "properties": {
+                "repo": _REPO,
+                "branch": _BRANCH,
+                "path": {"type": "string", "description": "The path in the repository."},
+                "allow_protected": {"type": "boolean",
+                                    "description": "True to permit a write under .github/ or .claude/."},
+                "allow": _ALLOW,
+                "seat": _SEAT,
+                "sitting": _SITTING,
+            },
+            "required": ["repo", "branch", "path"],
             "additionalProperties": False,
         },
     },
