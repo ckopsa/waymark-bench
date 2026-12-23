@@ -340,6 +340,42 @@ class Bench:
         meta = self.meta_read(repo.name).get(branch) or {}
         return meta.get("base") or repo.default_branch
 
+    def landing_target(self, repo, branch):
+        """Gives the branch a landing of this branch goes onto.
+
+        A branch prepared from another open branch lands against that
+        parent: the rebase, the submit's line count, the pull request's
+        lookup and destination, BENCH_TARGET, status and feedback all use
+        it, so a stacked pull request shows only its own lines. The parent
+        counts while it is on the remote and is not yet an ancestor of
+        land.target. A branch based on the default branch, or with no
+        recorded base, lands against land.target as before.
+
+        When the parent has merged or is gone from the remote, the branch
+        falls back to land.target. Its pull request against the parent is
+        not moved, so a second one may open against land.target; part 2
+        of this work (the fork point and the retarget) fixes that.
+        """
+        target = repo.land.target if repo.land else repo.default_branch
+        base = (self.meta_read(repo.name).get(branch) or {}).get("base")
+        if not base or base in (target, repo.default_branch, branch):
+            return target
+        if not self.bare_exists(repo.name):
+            return target
+        bare = self.bare_dir(repo.name)
+        parent = "refs/remotes/origin/" + base
+        if not git.ref_exists(parent, cwd=bare):
+            return target
+        onto = "refs/remotes/origin/" + target
+        if git.ref_exists(onto, cwd=bare) and git.run(
+                ["merge-base", "--is-ancestor", parent, onto], cwd=bare, check=False)[0] == 0:
+            return target
+        return base
+
+    def target_is_parent(self, repo, target):
+        """Tells if a landing target is a parent branch, not land.target."""
+        return target != (repo.land.target if repo.land else repo.default_branch)
+
     def ensure_bare(self, repo):
         """Makes the bare clone one time. Gives its path."""
         bare = self.bare_dir(repo.name)
@@ -909,6 +945,8 @@ def status(bench, args):
         }
         if markers is not None:
             answer["markers"] = markers
+    answer["target"] = bench.landing_target(repo, branch)
+    answer["target_is_parent"] = bench.target_is_parent(repo, answer["target"])
     answer["landing"] = item.view(max_bytes) if item else None
     return answer
 
@@ -2664,7 +2702,6 @@ def submit(bench, args):
         paths = status_paths(worktree)
         committed = False
         files = added = removed = 0
-        target = land.target if land else bench.base_of(repo, branch)
         against = "HEAD"
         if paths:
             if git.ref_exists("MERGE_HEAD", cwd=worktree):
@@ -2682,8 +2719,8 @@ def submit(bench, args):
             shutil.copyfile(index, saved)
             git.run(["add", "-A", "--", "."], cwd=worktree)
             try:
-                against = _against_of(bench, repo, worktree, target,
-                                      fetch=max_lines is not None)
+                against, target = _against_of(bench, repo, branch, worktree,
+                                              fetch=max_lines is not None)
             except BaseException:
                 os.replace(saved, index)
                 raise
@@ -2783,31 +2820,35 @@ def submit(bench, args):
     return answer
 
 
-def _against_of(bench, repo, worktree, target, fetch=False):
-    """Gives the commit the change's size is counted against.
+def _against_of(bench, repo, branch, worktree, fetch=False):
+    """Gives the commit the change's size is counted against, and the target.
 
     It is the merge base of the change with its target: what the pull
     request's diff shows. A merge of the base that the change carries is
     on both sides of that diff, so only the change's own lines count.
     While a merge is in progress, MERGE_HEAD is one side of the change.
-    Without a target ref or a merge base, the count is against HEAD.
+    Without a target ref or a merge base, the count is against HEAD. The
+    target is the landing's (a parent branch when it is stacked on one),
+    read after the fetch; without a land block it is the branch's base.
     """
     bare = bench.bare_dir(repo.name)
     if fetch:
         if git.run(["fetch", "--prune", "origin"], cwd=bare, check=False, timeout=600)[0] == 0:
             bench.follow_bases(repo, bare)
+    target = (bench.landing_target(repo, branch) if repo.land
+              else bench.base_of(repo, branch))
     try:
         target_ref = base_ref_of(bare, target)
     except Refusal:
-        return "HEAD"
+        return "HEAD", target
     heads = ["HEAD"]
     if git.ref_exists("MERGE_HEAD", cwd=worktree):
         heads.append("MERGE_HEAD")
     # merge-base A B C: the base of A and a merge of B and C.
     code, text, _ = git.run(["merge-base", target_ref] + heads, cwd=worktree, check=False)
     if code != 0 or not text.strip():
-        return "HEAD"
-    return text.split()[0]
+        return "HEAD", target
+    return text.split()[0], target
 
 
 def _has_work_to_land(bench, repo, branch, worktree):
@@ -2830,10 +2871,12 @@ def feedback(bench, args):
     bench.worktree(repo, branch)
     land = repo.land
     item = bench.landings.get(repo, branch)
+    target = bench.landing_target(repo, branch)
     answer = {
         "repo": repo.name,
         "branch": branch,
-        "target": land.target if land else repo.default_branch,
+        "target": target,
+        "target_is_parent": bench.target_is_parent(repo, target),
         "landing": item.view(max_bytes // 2) if item else None,
         "pull_request": None,
         "pipelines": [],
@@ -2872,7 +2915,6 @@ def feedback(bench, args):
             answer["unavailable"].append("%s: %s" % (name, exc))
             return default
 
-    target = land.target
     pr = attempt("pull_request", lambda: client.find_pull_request(branch, target), None,
                  FEEDBACK_READS)
     if pr is None and item and (item.state.get("pull_request") or {}).get("number"):
