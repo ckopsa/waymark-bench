@@ -274,6 +274,8 @@ class Bench:
         self.logs = {}
         # The check steps that run in the background, by check_id.
         self.checks = {}
+        # The setup steps that run or ended unread, by (repository, branch).
+        self.setups = {}
 
     def check_credentials(self):
         """Checks the forge credential of every repository. The rig runs it
@@ -713,17 +715,11 @@ def prepare(bench, args):
         fast_forwarded = False if created else bring_up(bare, path, branch, base_head)
         behind, behind_remote = lag_of(bare, path, branch, base_head)
         merging = git.ref_exists("MERGE_HEAD", cwd=path)
-        set_up = (bench.meta_read(repo.name).get(branch) or {}).get("setup") == "ok"
     # outside the lock: npm ci takes a minute, and the repository's other
     # worktrees need not wait for it
     setup = None
     if repo.setup is not None:
-        setup = {"ran": False, "ok": True} if set_up else run_setup(repo, branch, path)
-        if setup["ran"]:
-            with bench.lock(repo.name):
-                meta = bench.meta_read(repo.name)
-                meta.setdefault(branch, {"base": base})["setup"] = "ok" if setup["ok"] else "failed"
-                bench.meta_write(repo.name, meta)
+        setup = setup_answer(bench, repo, branch, path, base)
     with bench.lock(repo.name):
         dirty = status_paths(path)
         return {
@@ -744,6 +740,86 @@ def prepare(bench, args):
             "note": lag_note(branch, base, behind, behind_remote, merging),
             "setup": setup,
         }
+
+
+SETUP_WAIT = 20
+
+
+def setup_answer(bench, repo, branch, path, base):
+    """Gives prepare's setup answer. At most one setup step runs in a
+    worktree: the prepare that starts it waits up to SETUP_WAIT seconds,
+    inside the engine's call limit, and a prepare that finds it running
+    answers pending at once. A step that ends after its prepare stopped
+    waiting is answered by the next prepare. Pending is never written to
+    the meta, so a restart in the middle leaves the branch not set up."""
+    key = (repo.name, branch)
+    # The step writes the meta before it is done, under the repository's
+    # lock, so an absent entry and the meta read here agree.
+    with bench.lock(repo.name):
+        with bench._guard:
+            entry = bench.setups.get(key)
+            if entry is not None and entry["done"].is_set():
+                del bench.setups[key]
+                return entry["result"]
+            if entry is not None:
+                return setup_pending(entry)
+            if (bench.meta_read(repo.name).get(branch) or {}).get("setup") == "ok":
+                return {"ran": False, "ok": True}
+            entry = {"started": time.time(), "result": None, "done": threading.Event()}
+            bench.setups[key] = entry
+
+    def work():
+        try:
+            result = run_setup(repo, branch, path)
+        except Exception as exc:  # the next prepare reports it; a thread has no caller
+            result = {"ran": True, "ok": False, "exit_code": None,
+                      "output": "the setup step did not run: %s" % exc}
+        try:
+            if result["ran"]:
+                with bench.lock(repo.name):
+                    meta = bench.meta_read(repo.name)
+                    meta.setdefault(branch, {"base": base})["setup"] = (
+                        "ok" if result["ok"] else "failed")
+                    bench.meta_write(repo.name, meta)
+        finally:
+            entry["result"] = result
+            entry["done"].set()
+
+    # The thread runs in the call's context: it keeps the call's git token.
+    threading.Thread(target=contextvars.copy_context().run, args=(work,),
+                     name="setup-%s-%s" % key, daemon=True).start()
+    entry["done"].wait(SETUP_WAIT)
+    with bench._guard:
+        if not entry["done"].is_set():
+            return setup_pending(entry)
+        if bench.setups.get(key) is entry:
+            del bench.setups[key]
+    return entry["result"]
+
+
+def setup_pending(entry):
+    """Gives the answer for a setup step that still runs."""
+    return {"ran": False, "ok": None, "pending": True,
+            "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(entry["started"])),
+            "running_seconds": int(time.time() - entry["started"]),
+            "remedy": "the setup step is running in this worktree: call prepare again "
+                      "for its result"}
+
+
+def no_setup_unready(bench, repo, branch):
+    """Refuses while the branch's setup step runs, or after it failed."""
+    if repo.setup is None:
+        return
+    with bench._guard:
+        entry = bench.setups.get((repo.name, branch))
+    if entry is not None and not entry["done"].is_set():
+        raise Refusal("setup_pending", repo=repo.name, branch=branch,
+                      remedy="the setup step is still running in this worktree: call prepare "
+                             "until setup is not pending, then submit")
+    if (bench.meta_read(repo.name).get(branch) or {}).get("setup") == "failed":
+        raise Refusal("setup_failed", repo=repo.name, branch=branch,
+                      remedy="the setup step failed in this worktree: call prepare to run it "
+                             "again, then submit when setup is ok")
 
 
 def run_setup(repo, branch, path):
@@ -2584,6 +2660,7 @@ def submit(bench, args):
     with bench.lock(repo.name):
         worktree = bench.worktree(repo, branch)
         bench.no_landing(repo, branch)
+        no_setup_unready(bench, repo, branch)
         paths = status_paths(worktree)
         committed = False
         files = added = removed = 0
@@ -4919,7 +4996,10 @@ TOOL_SPECS = [
             "commits the worktree lacks, and note names the pull that brings it forward. "
             "When bench.json gives the repository a setup step (npm ci), prepare runs it in "
             "the worktree until it succeeds once, and setup answers {ran, ok, exit_code, "
-            "output}; a failed setup is reported, and the next prepare tries it again."
+            "output}; a failed setup is reported, and the next prepare tries it again. "
+            "One step runs in a worktree at a time: while it runs, prepare answers setup "
+            "{ran: false, ok: null, pending: true, started_at}, call it again for the "
+            "result, and submit refuses while setup is pending or failed."
         ),
         "schema": {
             "type": "object",
