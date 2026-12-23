@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -88,6 +89,82 @@ class TestPrepare(BenchCase):
         self.assertEqual(again, {"ran": False, "ok": True}, "once it succeeds, never again")
         with open(os.path.join(self.worktree("fresh"), "setup.log")) as handle:
             self.assertEqual(handle.read().split(), ["run", "run"])
+
+    def gated_setup(self):
+        """A setup step that logs its run, waits for the file `go`, and passes
+        when the file `ok` is there. Gives a function that creates a file."""
+        def touch(name):
+            util.write(os.path.join(self.root, name), "")
+        repo = self.config.repo("demo")
+        repo.setup = config_module.setup_from_dict("demo", {"command": (
+            "echo run >> setup.log; while [ ! -f %(go)s ]; do sleep 0.05; done; test -f %(ok)s"
+            % {"go": os.path.join(self.root, "go"), "ok": os.path.join(self.root, "ok")})})
+        self.addCleanup(touch, "go")
+        return touch
+
+    def setup_ended(self, branch):
+        self.assertTrue(self.bench.setups[("demo", branch)]["done"].wait(10))
+
+    def setup_runs(self, branch):
+        with open(os.path.join(self.worktree(branch), "setup.log")) as handle:
+            return len(handle.read().split())
+
+    def test_concurrent_prepares_on_one_branch_run_the_setup_step_once(self):
+        touch = self.gated_setup()
+        answers = []
+        with mock.patch.object(tools, "SETUP_WAIT", 0.3):
+            threads = [threading.Thread(target=lambda: answers.append(
+                self.ok("prepare", branch="fresh")["setup"])) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+            self.assertEqual([(a["ran"], a["ok"], a["pending"]) for a in answers],
+                             [(False, None, True)] * 2, "a slow step answers pending")
+            self.assertIn("started_at", answers[0])
+            self.assertEqual(self.setup_runs("fresh"), 1, "one step, not two")
+            self.assertIsNone(self.bench.meta_read("demo")["fresh"].get("setup"),
+                              "pending is not written: a restart runs the step again")
+            util.write(os.path.join(self.worktree("fresh"), "change.txt"), "x\n")
+            refused = self.refused("submit", branch="fresh", message="Change")
+            self.assertEqual(refused["refused"], "setup_pending")
+            self.assertIn("prepare", refused["remedy"])
+            touch("ok")
+            touch("go")
+            self.setup_ended("fresh")
+            passed = self.ok("prepare", branch="fresh")["setup"]
+            self.assertEqual((passed["ran"], passed["ok"], passed["exit_code"]), (True, True, 0),
+                             "the next prepare gives the result")
+            self.assertEqual(self.ok("prepare", branch="fresh")["setup"], {"ran": False, "ok": True})
+        self.assertEqual(self.setup_runs("fresh"), 1)
+
+    def test_prepares_on_two_branches_both_run_the_setup_step(self):
+        touch = self.gated_setup()
+        with mock.patch.object(tools, "SETUP_WAIT", 0.2):
+            for branch in ("one", "two"):
+                self.assertTrue(self.ok("prepare", branch=branch)["setup"]["pending"])
+            self.assertEqual((self.setup_runs("one"), self.setup_runs("two")), (1, 1),
+                             "one branch's step does not hold up another's")
+            touch("go")
+            self.setup_ended("one")
+            self.setup_ended("two")
+
+    def test_a_failed_setup_step_is_retried_and_refuses_submit(self):
+        touch = self.gated_setup()
+        with mock.patch.object(tools, "SETUP_WAIT", 0.2):
+            self.assertTrue(self.ok("prepare", branch="fresh")["setup"]["pending"])
+            touch("go")
+            self.setup_ended("fresh")
+            failed = self.ok("prepare", branch="fresh")["setup"]
+            self.assertEqual((failed["ran"], failed["ok"]), (True, False))
+            util.write(os.path.join(self.worktree("fresh"), "change.txt"), "x\n")
+            refused = self.refused("submit", branch="fresh", message="Change")
+            self.assertEqual(refused["refused"], "setup_failed")
+            self.assertIn("prepare", refused["remedy"])
+        touch("ok")
+        passed = self.ok("prepare", branch="fresh")["setup"]
+        self.assertEqual((passed["ran"], passed["ok"]), (True, True), "a failed step runs again")
+        self.assertEqual(self.setup_runs("fresh"), 2)
 
     def test_setup_needs_a_command(self):
         with self.assertRaises(config_module.ConfigError):
