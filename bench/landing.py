@@ -288,17 +288,20 @@ class Landing:
         remote = "refs/remotes/origin/" + self.branch
         lease = None
 
-        # The rebase, under the repository lock for the fetch.
+        # The rebase, under the repository lock for the fetch. The target is
+        # read after the fetch: a parent branch while it is open (see
+        # Bench.landing_target), land.target otherwise.
         if land.rebase:
             item = self.begin("rebase")
             with self.bench.lock(self.repo.name):
                 self.bench.fetch(self.repo)
+                target = self.set_target()
                 if git.ref_exists(remote, cwd=bare):
                     lease = git.rev_parse(remote, cwd=bare)
-                onto = "refs/remotes/origin/" + land.target
+                onto = "refs/remotes/origin/" + target
                 if not git.ref_exists(onto, cwd=bare):
                     self.finish(item, False, reason="the target branch %s is not on the remote"
-                                % land.target)
+                                % target)
                     return
                 before = git.rev_parse("HEAD", cwd=worktree)
                 # A branch with a merge on it (a seat merged the target in to
@@ -315,7 +318,7 @@ class Landing:
                     git.run([argv[0], "--abort"], cwd=worktree, check=False)
                     self.finish(item, False, exit_code=code, output=(err or text),
                                 reason="the %s %s has conflicts in: %s"
-                                % (verb, land.target, ", ".join(conflicts) or "unknown files"))
+                                % (verb, target, ", ".join(conflicts) or "unknown files"))
                     return
                 after = git.rev_parse("HEAD", cwd=worktree)
             with self.lock:
@@ -326,6 +329,7 @@ class Landing:
         else:
             with self.bench.lock(self.repo.name):
                 self.bench.fetch(self.repo)
+                target = self.set_target()
                 if git.ref_exists(remote, cwd=bare):
                     lease = git.rev_parse(remote, cwd=bare)
 
@@ -377,12 +381,12 @@ class Landing:
             item = self.begin("pull_request")
             try:
                 client = forge.client(self.repo)
-                existing = client.find_pull_request(self.branch, land.target)
+                existing = client.find_pull_request(self.branch, target)
                 if existing:
                     result = dict(existing, created=False)
                 else:
                     result = dict(client.create_pull_request(
-                        self.branch, land.target, title or self.branch, description or "",
+                        self.branch, target, title or self.branch, description or "",
                         close_source=land.pull_request.get("close_source_branch", True)),
                         created=True)
             except forge.ForgeError as exc:
@@ -419,6 +423,13 @@ class Landing:
             self.state["state"] = "landed"
             self.state["finished"] = now()
         self.save()
+
+    def set_target(self):
+        """Reads the landing's target after a fetch and keeps it in the state."""
+        target = self.bench.landing_target(self.repo, self.branch)
+        with self.lock:
+            self.state["target"] = target
+        return target
 
     def post_statuses(self):
         """Posts each stage that ran as a commit status on the pushed head, on
@@ -459,7 +470,7 @@ class Landing:
         env.update(self.repo.land.env)
         env["BENCH_REPO"] = self.repo.name
         env["BENCH_BRANCH"] = self.branch
-        env["BENCH_TARGET"] = self.repo.land.target
+        env["BENCH_TARGET"] = self.state.get("target") or self.repo.land.target
         env["GIT_TERMINAL_PROMPT"] = "0"
         try:
             proc = subprocess.Popen(
