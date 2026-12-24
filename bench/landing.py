@@ -287,10 +287,13 @@ class Landing:
         bare = self.bench.bare_dir(self.repo.name)
         remote = "refs/remotes/origin/" + self.branch
         lease = None
+        parent = self.bench.stacked_parent(self.repo, self.branch)
 
         # The rebase, under the repository lock for the fetch. The target is
         # read after the fetch: a parent branch while it is open (see
-        # Bench.landing_target), land.target otherwise.
+        # Bench.landing_target), land.target otherwise. A stacked branch
+        # rebases with --onto from its fork point, so a parent that was
+        # squashed, rebased or merged is not replayed.
         if land.rebase:
             item = self.begin("rebase")
             with self.bench.lock(self.repo.name):
@@ -303,12 +306,22 @@ class Landing:
                     self.finish(item, False, reason="the target branch %s is not on the remote"
                                 % target)
                     return
+                fork = self.bench.fork_point(self.repo, self.branch, worktree) if parent else None
+                if (fork and target != parent
+                        and not git.ref_exists("refs/remotes/origin/" + parent, cwd=bare)
+                        and not self.bench.merged_into(bare, fork, onto)):
+                    self.finish(item, False, reason=(
+                        "the parent branch %s was deleted from the remote without merging into "
+                        "%s: its commits would vanish from this change" % (parent, target)))
+                    return
                 before = git.rev_parse("HEAD", cwd=worktree)
                 # A branch with a merge on it (a seat merged the target in to
                 # resolve conflicts) takes the target by a merge: a rebase
                 # would drop that merge and replay the conflicts it resolved.
                 if git.out(["rev-list", "--merges", onto + "..HEAD"], cwd=worktree).strip():
                     verb, argv = "merge of", ["merge", "--no-edit", onto]
+                elif fork:
+                    verb, argv = "rebase onto", ["rebase", "--onto", onto, fork]
                 else:
                     verb, argv = "rebase onto", ["rebase", onto]
                 code, text, err = git.run(argv, cwd=worktree, check=False, timeout=600)
@@ -321,6 +334,9 @@ class Landing:
                                 % (verb, target, ", ".join(conflicts) or "unknown files"))
                     return
                 after = git.rev_parse("HEAD", cwd=worktree)
+                if parent:
+                    # the branch's own commits now sit on the target's head
+                    self.bench.record_fork(self.repo, self.branch, git.rev_parse(onto, cwd=bare))
             with self.lock:
                 self.state["rebased"] = after != before
                 self.state["head"] = after
@@ -382,6 +398,14 @@ class Landing:
             try:
                 client = forge.client(self.repo)
                 existing = client.find_pull_request(self.branch, target)
+                if not existing and parent and parent != target:
+                    # The parent merged: the pull request against it moves to
+                    # the target, keeping its number. One the forge already
+                    # moved was found above.
+                    stacked = client.find_pull_request(self.branch, parent)
+                    if stacked:
+                        existing = dict(client.retarget_pull_request(stacked, target),
+                                        moved_from=parent)
                 if existing:
                     result = dict(existing, created=False)
                 else:
