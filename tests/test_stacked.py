@@ -192,17 +192,43 @@ class TestParentMerged(BitbucketCase):
         self.assertEqual([c for c in self.calls if c[0] == "POST" and c[1] == "/pulls"], [])
         self.assertEqual(self.own(path), 1)
 
-    def test_a_parent_squashed_moves_the_pull_request_on_bitbucket(self):
+    def moved_on_bitbucket(self, **current):
+        """Submits a branch whose squashed parent merged, the open pull
+        request reading `current`; gives the answer, the worktree and the
+        body of the one PUT."""
         self.bitbucket()
         util.push_change(self.other, "parent", "docs/p.txt", "parent\n", message="the parent")
         path = self.prepared_on("work", "parent", "docs/w.txt")
         self.land_on_main("parent", how="squash", delete=False)
+        on_parent = dict(BITBUCKET_PR, destination={"branch": {"name": "parent"}})
         self.answers = {bitbucket_find("main"): ("GET", {"values": []}),
-                        bitbucket_find("parent"): ("GET", {"values": [dict(
-                            BITBUCKET_PR, destination={"branch": {"name": "parent"}})]}),
+                        bitbucket_find("parent"): ("GET", {"values": [on_parent]}),
                         "/pullrequests/7": ("PUT", BITBUCKET_PR),
+                        "/pullrequests/": ("GET", dict(on_parent, **current)),
                         "/commit/": ("POST", {})}
         answer = self.ok("submit", branch="work", message="mine", max_lines=400)
+        put = [body for method, p, body in self.calls if method == "PUT"]
+        self.assertEqual(len(put), 1)
+        return answer, path, put[0]
+
+    def test_a_move_on_bitbucket_resends_the_reviewers_and_description(self):
+        _, _, body = self.moved_on_bitbucket(
+            description="why", close_source_branch=False,
+            reviewers=[{"uuid": "{a}", "display_name": "A"}, {"uuid": "{b}"}])
+        self.assertEqual(body, {"title": "t", "description": "why",
+                                "reviewers": [{"uuid": "{a}"}, {"uuid": "{b}"}],
+                                "close_source_branch": False,
+                                "destination": {"branch": {"name": "main"}}})
+
+    def test_a_move_on_bitbucket_with_no_reviewers_sends_none(self):
+        _, _, body = self.moved_on_bitbucket(description="why", reviewers=[],
+                                             close_source_branch=True)
+        self.assertEqual(body, {"title": "t", "description": "why", "reviewers": [],
+                                "close_source_branch": True,
+                                "destination": {"branch": {"name": "main"}}})
+
+    def test_a_parent_squashed_moves_the_pull_request_on_bitbucket(self):
+        answer, path, _ = self.moved_on_bitbucket()
         # only the branch's own line counts, not the squashed parent's
         self.assertEqual(answer["lines_added"], 1)
         landing = answer["landing"]

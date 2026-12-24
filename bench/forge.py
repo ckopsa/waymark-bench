@@ -504,9 +504,18 @@ class Bitbucket(Client):
         return self._pr(data)
 
     def retarget_pull_request(self, pr, target):
-        """Moves an open pull request onto another destination branch."""
-        data = self.request("PUT", self.url("/pullrequests/%s" % pr["number"]), {
-            "title": pr.get("title"), "destination": {"branch": {"name": target}}})
+        """Moves an open pull request onto another destination branch. The PUT
+        may clear what it leaves out, so it resends the pull request's own
+        title, description, reviewers (by uuid) and close_source_branch."""
+        path = self.url("/pullrequests/%s" % pr["number"])
+        current = self.request("GET", path)
+        data = self.request("PUT", path, {
+            "title": current.get("title") or pr.get("title"),
+            "description": current.get("description") or "",
+            "reviewers": [{"uuid": r["uuid"]} for r in current.get("reviewers") or []
+                          if r.get("uuid")],
+            "close_source_branch": bool(current.get("close_source_branch", self.close_source)),
+            "destination": {"branch": {"name": target}}})
         return self._pr(data)
 
     def pull_request(self, number):
