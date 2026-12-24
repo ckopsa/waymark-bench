@@ -117,6 +117,35 @@ def behind(behind_by):
     return (behind_by or 0) > 0
 
 
+def destination_refusal(client, destination, target):
+    """Gives the merge's refusal when a pull request's destination is not
+    target: merging it would land the work on that branch, not on target.
+    The refusal names that parent branch and its open pull request against
+    target, to merge first. A destination that cannot be read refuses too.
+    None when the destination is target, or when no target was given."""
+    if not target:
+        return None
+    if not destination:
+        return {"refused": "destination_unreadable", "target": target,
+                "reason": "the pull request's destination branch cannot be read, so the rig "
+                          "cannot tell it lands on %s" % target}
+    if destination == target:
+        return None
+    try:
+        parent = client.find_pull_request(destination, target)
+    except ForgeError:
+        parent = None
+    first = {"number": parent["number"], "url": parent["url"]} if parent else None
+    if first:
+        then = "merge its pull request #%s first (%s)" % (first["number"], first["url"])
+    else:
+        then = "merge that branch into %s first" % target
+    return {"refused": "stacked", "destination": destination, "target": target,
+            "parent_branch": destination, "parent_pull_request": first,
+            "reason": "the pull request merges into the work branch %s, not %s: %s" % (
+                destination, target, then)}
+
+
 class ForgeError(Exception):
     """The forge did not answer, or refused. `status` is the HTTP status of a
     refusal, or None when nothing answered. `reset` is the instant a spent
@@ -541,15 +570,21 @@ class Bitbucket(Client):
         return states
 
     def merge_when_green(self, number, head_sha, required_checks, method="merge",
-                         advisory_checks=()):
+                         advisory_checks=(), target=None):
         """Merges one pull request when every required status is green on its
         head, in the answers of the GitHub path. A required name is the `key`
         of a commit status; Bitbucket's source hash is short, so the head
-        matches head_sha by a prefix. A red advisory status holds the merge."""
+        matches head_sha by a prefix. A red advisory status holds the merge.
+        With target, a pull request whose destination is not target is
+        refused (see destination_refusal)."""
         if not required_checks:
             return {"refused": "no_required_checks",
                     "reason": "the rig never merges a change nothing has tested"}
         data = self.request("GET", self.url("/pullrequests/%s" % number))
+        refused = destination_refusal(
+            self, ((data.get("destination") or {}).get("branch") or {}).get("name"), target)
+        if refused:
+            return refused
         state = (data.get("state") or "").upper()
         if state == "MERGED":
             return {"state": "merged", "sha": (data.get("merge_commit") or {}).get("hash")}
@@ -1281,18 +1316,22 @@ class GitHub(Client):
         return states
 
     def merge_when_green(self, number, head_sha, required_checks, method="merge",
-                         advisory_checks=()):
+                         advisory_checks=(), target=None):
         """Merges one pull request when every required check is green on its
         head and no advisory check is red. Gives one answer: {state: merged|closed|waiting|red|interrupted, ...} or
         {refused, reason}. A waiting answer names what it waits on in
         waits_on: `checks` (a required check, named in pending) or `github`
         (the checks are green and GitHub has not judged the pull request).
         The merge names head_sha, so GitHub refuses it when the head moved in
-        between."""
+        between. With target, a pull request whose base is not target is
+        refused (see destination_refusal)."""
         if not required_checks:
             return {"refused": "no_required_checks",
                     "reason": "the rig never merges a change nothing has tested"}
         data = self.request("GET", self.url("/pulls/%s" % number))
+        refused = destination_refusal(self, (data.get("base") or {}).get("ref"), target)
+        if refused:
+            return refused
         if data.get("merged") or data.get("merged_at"):
             return {"state": "merged", "sha": data.get("merge_commit_sha")}
         if data.get("state") == "closed":
@@ -1322,7 +1361,7 @@ class GitHub(Client):
                     or (data.get("head") or {}).get("sha") != head_sha
                     or data.get("draft") or data.get("mergeable") is False):
                 return self.merge_when_green(number, head_sha, required_checks, method,
-                                             advisory_checks)
+                                             advisory_checks, target)
         if data.get("mergeable_state") == "behind":
             # Branch protection wants the branch up to date: update_branch first.
             return {"state": "behind",

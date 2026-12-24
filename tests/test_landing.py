@@ -467,7 +467,10 @@ class TestHouseMerge(LandingCase):
 
     def setUp(self):
         LandingCase.setUp(self)
-        self.make({"stages": [], "pull_request": {
+        self.house("main")
+
+    def house(self, target):
+        self.make({"target": target, "stages": [], "pull_request": {
             "provider": "github", "owner": "o", "repo": "r", "auto_merge": True,
             "merge_by": "house"}})
 
@@ -584,6 +587,29 @@ class TestHouseMerge(LandingCase):
         self.assertEqual(answer["sha"], "merge999")
         self.assertEqual(self.merges(), [{"sha": "abc123", "merge_method": "squash"}])
 
+    def test_a_pull_request_against_a_work_branch_is_refused_naming_its_parent(self):
+        self.forge_with(pr=dict(OPEN_PR, base={"ref": "parent"}),
+                        runs=check_runs(("tests", "completed", "success")))
+        self.answers["/pulls?"] = ("GET", [dict(GITHUB_PR, number=6, html_url="https://github.com/o/r/pull/6",
+                                               head={"ref": "parent", "sha": "p1"})])
+        answer = self.refusal()
+        self.assertEqual(answer["refused"], "stacked")
+        self.assertEqual((answer["parent_branch"], answer["target"]), ("parent", "main"))
+        self.assertEqual(answer["parent_pull_request"],
+                         {"number": 6, "url": "https://github.com/o/r/pull/6"})
+        self.assertIn("#6", answer["reason"])
+
+    def test_a_merged_pull_request_against_a_work_branch_is_not_counted_merged(self):
+        self.forge_with(pr=dict(OPEN_PR, base={"ref": "parent"}, merged=True, state="closed"))
+        answer = self.refusal()
+        self.assertEqual((answer["refused"], answer["parent_pull_request"]), ("stacked", None))
+
+    def test_a_pull_request_whose_base_cannot_be_read_is_refused(self):
+        pr = dict(OPEN_PR)
+        del pr["base"]
+        self.forge_with(pr=pr, runs=check_runs(("tests", "completed", "success")))
+        self.assertEqual(self.refusal()["refused"], "destination_unreadable")
+
     def test_a_merged_or_closed_pull_request_says_so(self):
         self.forge_with(pr=dict(OPEN_PR, merged=True, merge_commit_sha="m1", state="closed"))
         self.assertEqual(self.green()["state"], "merged")
@@ -672,6 +698,7 @@ class TestHouseMerge(LandingCase):
                 if path.startswith("/compare/%s..." % base)]
 
     def test_a_green_head_on_a_master_base_compares_against_master_and_waits(self):
+        self.house("master")
         master_pr = dict(OPEN_PR, base={"ref": "master"})
         self.forge_with(pr=dict(master_pr, mergeable=None, mergeable_state="unknown"),
                         runs=check_runs(("tests", "completed", "success")))
@@ -683,6 +710,7 @@ class TestHouseMerge(LandingCase):
         self.assertEqual(self.merges(), [])
 
     def test_a_clean_head_on_a_master_base_merges(self):
+        self.house("master")
         self.forge_with(pr=dict(OPEN_PR, base={"ref": "master"}, mergeable_state="clean"),
                         runs=check_runs(("tests", "completed", "success")))
         self.answers["/compare/master...abc123"] = ("GET", {"behind_by": 0, "ahead_by": 1})
@@ -951,6 +979,28 @@ class TestBitbucketMerge(BitbucketCase):
         answer = self.green(required_checks=["bench/test", "bench/setup"], method="squash")
         self.assertEqual((answer["state"], answer["sha"]), ("merged", "m999"))
         self.assertEqual(self.merges(), [{"merge_strategy": "squash", "close_source_branch": False}])
+
+    def test_a_pull_request_against_a_work_branch_is_refused_naming_its_parent(self):
+        self.forge_with(pr=dict(BITBUCKET_PR, destination={"branch": {"name": "parent"}}),
+                        statuses=bitbucket_statuses(("bench/test", "SUCCESSFUL")))
+        self.answers["/pullrequests?"] = ("GET", {"values": [dict(
+            BITBUCKET_PR, id=6, links={"html": {"href": "https://bb/pr/6"}},
+            source={"branch": {"name": "parent"}, "commit": {"hash": "p1"}})]})
+        answer, refused = self.merge()
+        self.assertTrue(refused, answer)
+        self.assertEqual(answer["refused"], "stacked")
+        self.assertEqual(answer["parent_branch"], "parent")
+        self.assertEqual(answer["parent_pull_request"], {"number": 6, "url": "https://bb/pr/6"})
+        self.assertEqual(self.merges(), [])
+
+    def test_a_pull_request_whose_destination_cannot_be_read_is_refused(self):
+        pr = dict(BITBUCKET_PR)
+        del pr["destination"]
+        self.forge_with(pr=pr, statuses=bitbucket_statuses(("bench/test", "SUCCESSFUL")))
+        answer, refused = self.merge()
+        self.assertTrue(refused, answer)
+        self.assertEqual(answer["refused"], "destination_unreadable")
+        self.assertEqual(self.merges(), [])
 
     def test_a_missing_or_running_status_is_waiting(self):
         self.forge_with(statuses=bitbucket_statuses(("bench/setup", "INPROGRESS")))
