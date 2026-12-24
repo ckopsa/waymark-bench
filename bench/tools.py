@@ -3635,8 +3635,11 @@ def merge(bench, args):
     if method not in MERGE_METHODS:
         raise Refusal("input", field="method", reason="use merge, squash or rebase")
     try:
+        # A pull request against a parent work branch would land there, not
+        # on land.target: merge_when_green refuses it, naming the parent.
+        target = repo.land.target if repo.land else repo.default_branch
         answer = forge.client(repo).merge_when_green(number, head_sha, required, method,
-                                                     advisory)
+                                                     advisory, target=target)
     except forge.ForgeError as exc:
         raise Refusal("forge", reason=git.scrub(str(exc)))
     if answer.get("refused"):
