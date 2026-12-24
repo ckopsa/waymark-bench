@@ -347,30 +347,72 @@ class Bench:
         parent: the rebase, the submit's line count, the pull request's
         lookup and destination, BENCH_TARGET, status and feedback all use
         it, so a stacked pull request shows only its own lines. The parent
-        counts while it is on the remote and is not yet an ancestor of
-        land.target. A branch based on the default branch, or with no
-        recorded base, lands against land.target as before.
+        counts while it is on the remote and its work is not yet in
+        land.target (see merged_into). A branch based on the default branch,
+        or with no recorded base, lands against land.target as before.
 
         When the parent has merged or is gone from the remote, the branch
-        falls back to land.target. Its pull request against the parent is
-        not moved, so a second one may open against land.target; part 2
-        of this work (the fork point and the retarget) fixes that.
+        lands on land.target: the landing rebases it with --onto from its
+        fork point, so only its own commits move, and its pull request
+        against the parent is moved to land.target, not opened again.
         """
         target = repo.land.target if repo.land else repo.default_branch
-        base = (self.meta_read(repo.name).get(branch) or {}).get("base")
-        if not base or base in (target, repo.default_branch, branch):
-            return target
-        if not self.bare_exists(repo.name):
+        base = self.stacked_parent(repo, branch)
+        if base is None or not self.bare_exists(repo.name):
             return target
         bare = self.bare_dir(repo.name)
         parent = "refs/remotes/origin/" + base
         if not git.ref_exists(parent, cwd=bare):
             return target
         onto = "refs/remotes/origin/" + target
-        if git.ref_exists(onto, cwd=bare) and git.run(
-                ["merge-base", "--is-ancestor", parent, onto], cwd=bare, check=False)[0] == 0:
+        if git.ref_exists(onto, cwd=bare) and self.merged_into(bare, parent, onto):
             return target
         return base
+
+    def stacked_parent(self, repo, branch):
+        """Gives the recorded base of a branch when it is another branch than
+        land.target and the default one: the parent it is stacked on. None
+        otherwise."""
+        target = repo.land.target if repo.land else repo.default_branch
+        base = (self.meta_read(repo.name).get(branch) or {}).get("base")
+        if not base or base in (target, repo.default_branch, branch):
+            return None
+        return base
+
+    def fork_point(self, repo, branch, cwd):
+        """Gives the commit a stacked branch's own commits sit on: the parent's
+        head it was cut from, or last landed onto, as recorded. A worktree
+        prepared before the record falls back to its merge base with the
+        parent. None when the branch is not stacked or neither is known."""
+        parent = self.stacked_parent(repo, branch)
+        if parent is None:
+            return None
+        fork = (self.meta_read(repo.name).get(branch) or {}).get("fork")
+        if fork and git.run(["merge-base", "--is-ancestor", fork, "HEAD"],
+                            cwd=cwd, check=False)[0] == 0:
+            return fork
+        ref = "refs/remotes/origin/" + parent
+        if not git.ref_exists(ref, cwd=cwd):
+            return None
+        code, text, _ = git.run(["merge-base", ref, "HEAD"], cwd=cwd, check=False)
+        return (text.strip() or None) if code == 0 else None
+
+    def record_fork(self, repo, branch, fork):
+        """Records the fork point of a stacked branch (see fork_point)."""
+        meta = self.meta_read(repo.name)
+        meta.setdefault(branch, {})["fork"] = fork
+        self.meta_write(repo.name, meta)
+
+    def merged_into(self, cwd, commit, onto):
+        """Tells if a commit's work is already in onto: it is an ancestor, or a
+        merge of it into onto changes nothing, as when onto took it by a
+        squash or a rebase."""
+        if git.run(["merge-base", "--is-ancestor", commit, onto], cwd=cwd, check=False)[0] == 0:
+            return True
+        code, text, _ = git.run(["merge-tree", "--write-tree", onto, commit], cwd=cwd, check=False)
+        if code != 0 or not text.strip():
+            return False
+        return text.split()[0] == git.rev_parse(onto + "^{tree}", cwd=cwd)
 
     def target_is_parent(self, repo, target):
         """Tells if a landing target is a parent branch, not land.target."""
@@ -728,7 +770,7 @@ def prepare(bench, args):
     with bench.lock(repo.name):
         bare = bench.fetch(repo)
         path = bench.wt_dir(repo.name, branch)
-        created = False
+        created, fork = False, None
         if not os.path.isdir(path):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             if git.ref_exists("refs/heads/" + branch, cwd=bare):
@@ -740,9 +782,11 @@ def prepare(bench, args):
                 start = base_ref_of(bare, base)
                 git.run(["worktree", "add", "--force", "-b", branch, path, start],
                         cwd=bare, timeout=600)
+                # the fork point: the base's head this branch was cut from
+                fork = git.rev_parse(start, cwd=bare)
             created = True
             meta = bench.meta_read(repo.name)
-            meta[branch] = {"base": base}
+            meta[branch] = {"base": base, "fork": fork} if fork else {"base": base}
             bench.meta_write(repo.name, meta)
         else:
             base = bench.base_of(repo, branch)
@@ -2848,7 +2892,14 @@ def _against_of(bench, repo, branch, worktree, fetch=False):
     code, text, _ = git.run(["merge-base", target_ref] + heads, cwd=worktree, check=False)
     if code != 0 or not text.strip():
         return "HEAD", target
-    return text.split()[0], target
+    against = text.split()[0]
+    # A stacked branch whose parent was squashed or rebased away counts from
+    # its fork point, so the parent's commits are not counted as its own.
+    fork = bench.fork_point(repo, branch, worktree) if repo.land else None
+    if fork and fork != against and git.run(
+            ["merge-base", "--is-ancestor", against, fork], cwd=worktree, check=False)[0] == 0:
+        return fork, target
+    return against, target
 
 
 def _has_work_to_land(bench, repo, branch, worktree):

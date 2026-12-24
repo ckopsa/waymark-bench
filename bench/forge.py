@@ -503,6 +503,12 @@ class Bitbucket(Client):
         })
         return self._pr(data)
 
+    def retarget_pull_request(self, pr, target):
+        """Moves an open pull request onto another destination branch."""
+        data = self.request("PUT", self.url("/pullrequests/%s" % pr["number"]), {
+            "title": pr.get("title"), "destination": {"branch": {"name": target}}})
+        return self._pr(data)
+
     def pull_request(self, number):
         return self._pr(self.request("GET", self.url("/pullrequests/%s" % number)))
 
@@ -961,6 +967,11 @@ class GitHub(Client):
         data = self.request("POST", self.url("/pulls"), {
             "title": title, "body": description, "head": branch, "base": target})
         return self._pr(data)
+
+    def retarget_pull_request(self, pr, target):
+        """Moves an open pull request onto another base branch."""
+        return self._pr(self.request("PATCH", self.url("/pulls/%s" % pr["number"]),
+                                     {"base": target}))
 
     def pull_request(self, number):
         return self._pr(self.request("GET", self.url("/pulls/%s" % number)))

@@ -1,7 +1,10 @@
 """The tests of a stacked landing: a branch prepared from another open
-branch lands against that branch, not land.target (Bench.landing_target)."""
+branch lands against that branch, not land.target (Bench.landing_target);
+once that parent merges, it lands on land.target with only its own commits
+and its pull request moves there."""
 
 import unittest
+import urllib.parse
 
 from . import util
 from .test_landing import BITBUCKET_PR, GITHUB_PR, BitbucketCase
@@ -99,14 +102,15 @@ class TestStackedLanding(BitbucketCase):
         status = self.ok("status", branch="work")
         self.assertEqual((status["target"], status["target_is_parent"]), ("main", False))
 
-    def test_a_parent_gone_from_the_remote_falls_back(self):
+    def test_a_parent_deleted_unmerged_fails_the_landing(self):
         self.make({"stages": []})
         self.parent()
         self.child()
         util.git(["push", "origin", "--delete", "parent"], cwd=self.other)
-        landing = self.ok("submit", branch="work", message="mine")["landing"]
-        self.assertEqual(landing["state"], "landed", landing)
-        self.assertEqual(landing["target"], "main")
+        answer = self.refused("submit", branch="work", message="mine")
+        self.assertEqual(answer["step"], "rebase")
+        self.assertIn("parent", answer["reason"])
+        self.assertIn("without merging", answer["reason"])
 
     def test_a_default_base_is_unchanged(self):
         self.github()
@@ -129,6 +133,151 @@ class TestStackedLanding(BitbucketCase):
         landing = self.ok("submit", branch="work", message="mine")["landing"]
         self.assertEqual(landing["state"], "landed", landing)
         self.assertEqual(landing["target"], "main")
+
+
+def bitbucket_find(target):
+    """The start of the path of a Bitbucket lookup of work's pull request."""
+    return "/pullrequests?" + urllib.parse.urlencode(
+        {"q": 'source.branch.name="work" AND destination.branch.name="%s"' % target})
+
+
+class TestParentMerged(BitbucketCase):
+    """Part 2: after the parent merges, the branch lands on land.target with
+    only its own commits, and its pull request moves there."""
+
+    def setUp(self):
+        BitbucketCase.setUp(self)
+        self.other = util.clone(self.root, self.clone_url)
+
+    def prepared_on(self, branch, base, name):
+        self.ok("prepare", branch=branch, base=base)
+        path = self.bench.wt_dir("demo", branch)
+        self.change(path, name=name, text=branch + "\n")
+        return path
+
+    def land_on_main(self, branch, how="squash", delete=True):
+        """Lands a branch on main on the remote, as a forge would."""
+        util.git(["fetch", "origin"], cwd=self.other)
+        util.git(["checkout", "-B", "main", "origin/main"], cwd=self.other)
+        if how == "squash":
+            util.git(["merge", "--squash", "origin/" + branch], cwd=self.other)
+            util.git(["commit", "-m", branch + ", squashed"], cwd=self.other)
+        else:
+            util.git(["merge", "--no-ff", "--no-edit", "origin/" + branch], cwd=self.other)
+        util.git(["push", "origin", "main"], cwd=self.other)
+        if delete:
+            util.git(["push", "origin", "--delete", branch], cwd=self.other)
+
+    def own(self, path):
+        """The commits of a worktree over the remote's main."""
+        self.remote_head("main")
+        return int(util.git(["rev-list", "--count", "refs/remotes/origin/main..HEAD"],
+                            cwd=path).strip())
+
+    def test_a_parent_merged_by_a_merge_commit_moves_the_pull_request_on_github(self):
+        self.make({"stages": [], "pull_request": {"provider": "github", "owner": "o", "repo": "r"}})
+        util.push_change(self.other, "parent", "docs/p.txt", "parent\n", message="the parent")
+        path = self.prepared_on("work", "parent", "docs/w.txt")
+        self.land_on_main("parent", how="merge")
+        self.answers = {"/pulls?head=o%3Awork&base=main": ("GET", []),
+                        "/pulls?head=o%3Awork&base=parent": ("GET", [dict(GITHUB_PR, base={"ref": "parent"})]),
+                        "/pulls/7": ("PATCH", GITHUB_PR)}
+        landing = self.ok("submit", branch="work", message="mine")["landing"]
+        self.assertEqual(landing["state"], "landed", landing)
+        self.assertEqual(landing["target"], "main")
+        pr = landing["pull_request"]
+        self.assertEqual((pr["number"], pr["target"], pr["moved_from"], pr["created"]),
+                         (7, "main", "parent", False))
+        self.assertIn(("PATCH", "/pulls/7", {"base": "main"}), self.calls)
+        self.assertEqual([c for c in self.calls if c[0] == "POST" and c[1] == "/pulls"], [])
+        self.assertEqual(self.own(path), 1)
+
+    def test_a_parent_squashed_moves_the_pull_request_on_bitbucket(self):
+        self.bitbucket()
+        util.push_change(self.other, "parent", "docs/p.txt", "parent\n", message="the parent")
+        path = self.prepared_on("work", "parent", "docs/w.txt")
+        self.land_on_main("parent", how="squash", delete=False)
+        self.answers = {bitbucket_find("main"): ("GET", {"values": []}),
+                        bitbucket_find("parent"): ("GET", {"values": [dict(
+                            BITBUCKET_PR, destination={"branch": {"name": "parent"}})]}),
+                        "/pullrequests/7": ("PUT", BITBUCKET_PR),
+                        "/commit/": ("POST", {})}
+        answer = self.ok("submit", branch="work", message="mine", max_lines=400)
+        # only the branch's own line counts, not the squashed parent's
+        self.assertEqual(answer["lines_added"], 1)
+        landing = answer["landing"]
+        self.assertEqual(landing["state"], "landed", landing)
+        self.assertEqual(landing["target"], "main")
+        self.assertEqual((landing["pull_request"]["number"], landing["pull_request"]["moved_from"]),
+                         (7, "parent"))
+        put = [body for method, p, body in self.calls if method == "PUT"]
+        self.assertEqual(put[0]["destination"], {"branch": {"name": "main"}})
+        self.assertEqual([c for c in self.calls if c[0] == "POST" and c[1] == "/pullrequests"], [])
+        self.assertEqual(self.own(path), 1)
+
+    def test_a_pull_request_the_forge_already_moved_is_kept(self):
+        self.make({"stages": [], "pull_request": {"provider": "github", "owner": "o", "repo": "r"}})
+        util.push_change(self.other, "parent", "docs/p.txt", "parent\n", message="the parent")
+        self.prepared_on("work", "parent", "docs/w.txt")
+        self.land_on_main("parent")
+        self.answers = {"/pulls?head=o%3Awork&base=main": ("GET", [GITHUB_PR])}
+        landing = self.ok("submit", branch="work", message="mine")["landing"]
+        self.assertEqual(landing["pull_request"]["number"], 7)
+        self.assertEqual([c for c in self.calls if c[0] in ("PATCH", "POST")], [])
+
+    def test_a_parent_rebased_while_open_replays_only_the_branch(self):
+        self.make({"stages": []})
+        util.push_change(self.other, "parent", "docs/p.txt", "parent\n", message="the parent")
+        path = self.prepared_on("work", "parent", "docs/w.txt")
+        util.git(["checkout", "-B", "main", "origin/main"], cwd=self.other)
+        util.push_change(self.other, "main", "docs/m.txt", "main\n", message="main moved")
+        # the parent is rebased onto main and reworded, so its old commit
+        # would conflict if it were replayed
+        util.git(["checkout", "parent"], cwd=self.other)
+        util.git(["rebase", "main"], cwd=self.other)
+        util.write(self.other + "/docs/p.txt", "parent, again\n")
+        util.git(["commit", "-a", "--amend", "--no-edit"], cwd=self.other)
+        util.git(["push", "--force", "origin", "parent"], cwd=self.other)
+        landing = self.ok("submit", branch="work", message="mine")["landing"]
+        self.assertEqual(landing["state"], "landed", landing)
+        self.assertEqual(landing["target"], "parent")
+        self.assertEqual(util.git(["rev-parse", "HEAD^"], cwd=path).strip(),
+                         self.remote_head("parent"))
+        self.assertEqual(self.bench.meta_read("demo")["work"]["fork"], self.remote_head("parent"))
+
+    def test_a_chain_of_three_lands_in_order(self):
+        self.make({"stages": []})
+        util.push_change(self.other, "parent", "docs/p.txt", "parent\n", message="the parent")
+        work = self.prepared_on("work", "parent", "docs/w.txt")
+        self.assertEqual(self.ok("submit", branch="work", message="w")["landing"]["target"], "parent")
+        third = self.prepared_on("third", "work", "docs/t.txt")
+        self.assertEqual(self.ok("submit", branch="third", message="t")["landing"]["target"], "work")
+
+        self.land_on_main("parent")
+        self.change(work, name="docs/w2.txt", text="w2\n")
+        landing = self.ok("submit", branch="work", message="w2")["landing"]
+        self.assertEqual((landing["state"], landing["target"]), ("landed", "main"), landing)
+        self.assertEqual(self.own(work), 2)
+
+        self.land_on_main("work")
+        self.change(third, name="docs/t2.txt", text="t2\n")
+        landing = self.ok("submit", branch="third", message="t2")["landing"]
+        self.assertEqual((landing["state"], landing["target"]), ("landed", "main"), landing)
+        self.assertEqual(self.own(third), 2)
+
+    def test_no_recorded_fork_falls_back_to_the_merge_base(self):
+        self.make({"stages": []})
+        util.push_change(self.other, "parent", "docs/p.txt", "parent\n", message="the parent")
+        path = self.prepared_on("work", "parent", "docs/w.txt")
+        meta = self.bench.meta_read("demo")
+        meta["work"].pop("fork")
+        self.bench.meta_write("demo", meta)
+        self.assertEqual(self.bench.fork_point(self.bench.repo("demo"), "work", path),
+                         self.remote_head("parent"))
+        self.land_on_main("parent", delete=False)
+        landing = self.ok("submit", branch="work", message="mine")["landing"]
+        self.assertEqual((landing["state"], landing["target"]), ("landed", "main"), landing)
+        self.assertEqual(self.own(path), 1)
 
 
 if __name__ == "__main__":
