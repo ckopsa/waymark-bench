@@ -2588,6 +2588,24 @@ def abort_merge(worktree, repo_name, branch):
     return answer
 
 
+def _source_branch(args, branch):
+    """Gives the branch a pull from branch merges in: a plain name, not the worktree's."""
+    name = _text(args, "source_branch")
+    if name is None:
+        raise Refusal("input", field="source_branch", reason="from branch needs source_branch")
+    try:
+        check_branch(name)
+    except Refusal as exc:
+        raise Refusal("input", field="source_branch", reason=exc.data.get("reason"))
+    if name.startswith(("origin/", "refs/", "remotes/")):
+        raise Refusal("input", field="source_branch",
+                      reason="give the plain branch name, without a remote or ref prefix")
+    if name == branch:
+        raise Refusal("input", field="source_branch",
+                      reason="that is the worktree's own branch: use from head")
+    return name
+
+
 def _merge_in(worktree, branch, base, remote):
     """Merges remote into the worktree: fast-forward only when base is None."""
     before = status_paths(worktree)
@@ -2623,7 +2641,7 @@ def _merge_in(worktree, branch, base, remote):
 
 
 def pull(bench, args):
-    """Brings the worktree to the branch head, or merges the base in.
+    """Brings the worktree to the branch head, or merges the base or a named branch in.
 
     A dirty worktree's edits are put aside first and put back after the
     merge (reapplied). A merge that stops on a conflict holds them until a
@@ -2632,11 +2650,12 @@ def pull(bench, args):
     repo = bench.repo(args.get("repo"))
     branch = check_branch(_text(args, "branch", required=True))
     source = _text(args, "from", default="base")
-    if source not in ("base", "head"):
-        raise Refusal("input", field="from", reason="use base or head")
+    if source not in ("base", "head", "branch"):
+        raise Refusal("input", field="from", reason="use base, head or branch")
     abort = args.get("abort", False)
     if not isinstance(abort, bool):
         raise Refusal("input", field="abort", reason="use true or false")
+    named = _source_branch(args, branch) if source == "branch" and not abort else None
     with bench.lock(repo.name):
         worktree = bench.worktree(repo, branch)
         bench.no_landing(repo, branch)
@@ -2658,6 +2677,13 @@ def pull(bench, args):
                 return {"repo": repo.name, "branch": branch, "head": head_of(worktree),
                         "merged": False, "conflicts": [],
                         "reason": "the branch is not on the remote"}
+        elif named:
+            # A branch of the same remote, merged in exactly as the base is.
+            remote = "refs/remotes/origin/" + named
+            if not git.ref_exists(remote, cwd=bare):
+                raise Refusal("input", field="source_branch",
+                              reason="the branch is not on the remote")
+            base = named
         else:
             base = bench.base_of(repo, branch)
             remote = base_ref_of(bare, base)
@@ -2669,6 +2695,8 @@ def pull(bench, args):
             raise
         answer = {"repo": repo.name, "branch": branch}
         answer.update(merged)
+        if named:
+            answer["source_branch"] = answer.pop("base")
         if merged.get("merge_in_progress"):
             answer["reapplied"] = [{"path": name, "status": "held"} for name in stashed]
         else:
@@ -5549,8 +5577,15 @@ TOOL_SPECS = [
             "properties": {
                 "repo": _REPO,
                 "branch": _BRANCH,
-                "from": {"type": "string", "enum": ["base", "head"],
-                         "description": "base merges the base branch in. head moves to the remote branch."},
+                "from": {"type": "string", "enum": ["base", "head", "branch"],
+                         "description": ("base merges the base branch in. head moves to the remote "
+                                         "branch. branch merges source_branch in, as base does: "
+                                         "to bring a moved branch of a stack up into this one.")},
+                "source_branch": {"type": "string",
+                                  "description": ("With from branch: the plain name of another "
+                                                  "branch of this repository's remote, merged in "
+                                                  "with a merge commit. Not a URL, a ref or the "
+                                                  "worktree's own branch.")},
                 "abort": {"type": "boolean",
                           "description": "True aborts the merge in progress; from is then not read."},
                 "seat": _SEAT,

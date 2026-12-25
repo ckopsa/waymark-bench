@@ -1177,6 +1177,43 @@ class TestPull(BenchCase):
         self.assertTrue(answer["merged"])
         self.assertTrue(os.path.isfile(os.path.join(self.worktree(), "docs/head.txt")))
 
+    def test_pull_from_branch_merges_a_named_branch_with_a_merge_commit(self):
+        path = self.prepared()
+        util.write(os.path.join(path, "docs/mine.txt"), "on work\n")
+        self.ok("submit", branch="work", message="our file", trailers=["Seat: test"])
+        other = util.clone(self.root, self.clone_url)
+        util.push_change(other, "stack-1", "docs/stack.txt", "from the lower branch\n")
+        answer = self.ok("pull", branch="work", source_branch="stack-1", **{"from": "branch"})
+        self.assertTrue(answer["merged"])
+        self.assertEqual(answer["conflicts"], [])
+        self.assertEqual(answer["source_branch"], "stack-1")
+        self.assertTrue(os.path.isfile(os.path.join(path, "docs/stack.txt")))
+        parents = util.git(["rev-list", "--parents", "-n", "1", "HEAD"], cwd=path).split()
+        self.assertEqual(len(parents), 3)
+
+    def test_pull_from_branch_leaves_the_markers_on_a_conflict(self):
+        path = self.prepared()
+        util.write(os.path.join(path, "docs/a.txt"), "alpha\nours\ncharlie\n")
+        self.ok("submit", branch="work", message="our line", trailers=["Seat: test"])
+        other = util.clone(self.root, self.clone_url)
+        util.push_change(other, "stack-1", "docs/a.txt", "alpha\ntheirs\ncharlie\n")
+        answer = self.ok("pull", branch="work", source_branch="stack-1", **{"from": "branch"})
+        self.assertFalse(answer["merged"])
+        self.assertEqual(answer["conflicts"], ["docs/a.txt"])
+        self.assertTrue(answer["merge_in_progress"])
+        self.assertEqual(answer["markers"],
+                         [{"path": "docs/a.txt", "ranges": [{"start": 2, "end": 6}]}])
+        self.assertTrue(self.ok("status", branch="work")["merge_in_progress"])
+
+    def test_pull_from_branch_refuses_a_branch_it_may_not_merge(self):
+        self.prepared()
+        for name in ["no-such-branch", "work", "-x", "main:work", "+main",
+                     "origin/main", "refs/heads/main", "main~1", ""]:
+            answer = self.refused("pull", branch="work", source_branch=name,
+                                  **{"from": "branch"})
+            self.assertEqual(answer["refused"], "input", name)
+            self.assertEqual(answer["field"], "source_branch", name)
+
 
 class TestDiff(BenchCase):
 
