@@ -12,7 +12,7 @@ import threading
 import unittest
 from unittest import mock
 
-from bench import config as config_module, tools
+from bench import config as config_module, git, tools
 from bench.tools import Bench
 
 from . import util
@@ -1587,20 +1587,24 @@ class TestSubmit(BenchCase):
         self.assertEqual(answer["refused"], "push_rejected")
         self.assertIn("pull", answer["remedy"])
 
-    def test_submit_names_the_end_of_a_failed_hook(self):
-        # A hook prints its progress first and its error last: the refusal keeps the end.
+    def test_submit_commits_past_a_failing_hook_of_the_repository(self):
+        # The landing runs the checks as its steps; the repository's hooks never run.
         path = self.prepared()
         hooks = util.git(["rev-parse", "--git-path", "hooks"], cwd=path).strip()
         hook = os.path.join(path, hooks, "pre-commit")
-        util.write(hook, "#!/bin/sh\nfor i in $(seq 1 100); do echo \"codegen progress line $i\"; done\n"
-                         "echo 'ERROR: the real cause' >&2\nexit 1\n")
+        util.write(hook, "#!/bin/sh\necho 'ERROR: lint failed' >&2\nexit 1\n")
         os.chmod(hook, 0o755)
         util.write(os.path.join(path, "docs/a.txt"), "alpha\nours\ncharlie\n")
-        answer = self.refused("submit", branch="work", message="our change")
-        self.assertEqual(answer["refused"], "commit_failed")
-        self.assertIn("ERROR: the real cause", answer["reason"])
-        self.assertTrue(answer["reason"].startswith("…"))
-        self.assertNotIn("progress line 1\n", answer["reason"])
+        answer = self.ok("submit", branch="work", message="our change")
+        self.assertTrue(answer["committed"])
+
+    def test_a_failure_names_the_end_of_the_output(self):
+        # A command prints its progress first and its error last: the reason keeps the end.
+        text = "".join("codegen progress line %d\n" % i for i in range(1, 101))
+        reason = git.failure("", text + "ERROR: the real cause\n")
+        self.assertIn("ERROR: the real cause", reason)
+        self.assertTrue(reason.startswith("…"))
+        self.assertNotIn("progress line 1\n", reason)
 
 
 class TestDiscard(BenchCase):

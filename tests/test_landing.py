@@ -212,6 +212,39 @@ class TestLandingSteps(LandingCase):
         self.assertIn("work main", output)
 
 
+class TestRepositoryHooks(LandingCase):
+
+    def shared_hooks_path(self):
+        code = util.subprocess.run(
+            ["git", "config", "--get", "core.hooksPath"], cwd=self.bench.bare_dir("demo"),
+            capture_output=True, text=True)
+        return code.stdout.strip() if code.returncode == 0 else None
+
+    def test_a_failing_hook_in_the_shared_config_does_not_stop_a_commit(self):
+        self.make({"stages": STAGES})
+        path = self.prepared()
+        hooks = os.path.join(self.root, "hooks")
+        util.write(os.path.join(hooks, "pre-commit"), "#!/bin/sh\necho lint failed\nexit 1\n")
+        os.chmod(os.path.join(hooks, "pre-commit"), 0o755)
+        util.git(["config", "core.hooksPath", hooks], cwd=self.bench.bare_dir("demo"))
+        self.change(path)
+        answer = self.ok("submit", branch="work", message="change one line")
+        self.assertTrue(answer["committed"])
+        self.assertEqual(answer["landing"]["state"], "landed")
+        self.assertEqual(self.remote_head("work"), answer["commit"])
+
+    def test_a_step_that_sets_a_hooks_path_leaves_it_unset(self):
+        self.make({"stages": [
+            {"name": "setup", "command": "git config core.hooksPath .husky"},
+            {"name": "test", "command": "echo tests pass"},
+        ]})
+        path = self.prepared()
+        self.change(path)
+        answer = self.ok("submit", branch="work", message="change one line")
+        self.assertEqual(answer["landing"]["state"], "landed")
+        self.assertIsNone(self.shared_hooks_path())
+
+
 class TestLandingRebase(LandingCase):
 
     def test_the_landing_rebases_onto_the_moved_target(self):
