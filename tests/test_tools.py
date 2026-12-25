@@ -1595,8 +1595,8 @@ class TestSubmit(BenchCase):
         util.write(hook, "#!/bin/sh\necho 'ERROR: lint failed' >&2\nexit 1\n")
         os.chmod(hook, 0o755)
         util.write(os.path.join(path, "docs/a.txt"), "alpha\nours\ncharlie\n")
-        answer = self.ok("submit", branch="work", message="our change")
-        self.assertTrue(answer["committed"])
+        self.ok("submit", branch="work", message="our change")
+        self.assertEqual(util.git(["log", "-1", "--format=%s"], cwd=path).strip(), "our change")
 
     def test_a_failure_names_the_end_of_the_output(self):
         # A command prints its progress first and its error last: the reason keeps the end.
