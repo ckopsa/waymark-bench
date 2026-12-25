@@ -490,6 +490,14 @@ class Landing:
 
     def _shell(self, stage, worktree):
         """Runs one step. Gives (exit_code, output). A timeout gives -1."""
+        try:
+            return self._run_step(stage, worktree)
+        finally:
+            # A step can write core.hooksPath (husky install) into the config
+            # every worktree of the repository shares; it never stays there.
+            git.run(["config", "--unset-all", "core.hooksPath"], cwd=worktree, check=False)
+
+    def _run_step(self, stage, worktree):
         env = dict(os.environ)
         env.update(self.repo.land.env)
         env["BENCH_REPO"] = self.repo.name

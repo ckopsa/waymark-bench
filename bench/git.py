@@ -49,6 +49,9 @@ def scrub(text):
 def config_args(token=None, config=None):
     """Gives the -c flags for every call."""
     args = identity(config) + ["-c", "advice.detachedHead=false"]
+    # The repository's own hooks never run: the landing runs its checks as
+    # steps, and a hook a setup step turned on (husky) only fails a commit.
+    args += ["-c", "core.hooksPath=/dev/null"]
     if token:
         # An empty value first: it drops the helpers of the system.
         args += ["-c", "credential.helper=", "-c", "credential.helper=" + CREDENTIAL_HELPER]
